@@ -2,12 +2,12 @@
 空间转录组基因相关性分析
 
 核心技术:
-1. ✅ 共享内存 - 多进程共享数据,零拷贝
-2. ✅ 分批流式处理 - 内存占用<1GB
-3. ✅ Numba向量化加速 - 计算速度提升10-20x
-4. ✅ 内存映射 - 支持TB级数据
-5. ✅ float16压缩 - 内存占用减半
-6. ✅ 精确Student-t双侧P值 (不完全Beta函数, Numba加速)
+1. 共享内存 - 零拷贝结果缓冲区, 命名带进程/实例唯一前缀, 支持并发调用
+2. 分批流式处理 - 按 max_memory_mb 自动限制批次大小, 内存占用可控
+3. Numba向量化加速 - Pearson/Spearman 批量计算, 线程数由 n_workers 控制
+4. 内存映射 - 共享内存不可用时自动回退到临时文件映射
+5. 精确Student-t双侧P值 - 正则化不完全Beta函数 (Numba加速), 与 SciPy 一致
+6. 全局精确多重检验校正 - BH/Bonferroni/Holm 等在全量P值上一次性完成
 """
 
 import math
@@ -39,7 +39,8 @@ except ImportError:
     TQDM_AVAILABLE = False
 
 try:
-    from numba import njit, prange, float32, int32
+    from numba import (njit, prange, float32, int32,
+                       get_num_threads, set_num_threads)
     NUMBA_AVAILABLE = True
 except ImportError:
     NUMBA_AVAILABLE = False
@@ -50,12 +51,24 @@ except ImportError:
         return decorator
     def prange(x):
         return range(x)
+    def get_num_threads():
+        return 1
+    def set_num_threads(n):
+        return None
 
 # ========== 配置 ==========
 # 内存限制配置
 MAX_MEMORY_MB = 512  # 限制最大内存使用
 BATCH_SIZE = 500     # 每批处理500个基因对
-CACHE_DIR = tempfile.mkdtemp(prefix="correlation_cache_")
+_CACHE_DIR = None
+
+
+def _get_cache_dir():
+    """Lazily create the fallback cache directory (never at import time)."""
+    global _CACHE_DIR
+    if _CACHE_DIR is None:
+        _CACHE_DIR = tempfile.mkdtemp(prefix="correlation_cache_")
+    return _CACHE_DIR
 
 # ========== 精确 Student-t 双侧 P 值 (Numba 兼容) ==========
 _BETA_EPS = 3e-14
@@ -142,7 +155,7 @@ def _correlation_pvalue(r: float, n_valid: int) -> float:
 
 # ========== Numba ==========
 if NUMBA_AVAILABLE:
-    @njit(fastmath=True, cache=True)
+    @njit(cache=True)
     def _get_ranks(values: np.ndarray) -> np.ndarray:
         """Numba的秩计算 (用于Spearman)"""
         n = len(values)
@@ -167,7 +180,7 @@ if NUMBA_AVAILABLE:
         
         return ranks
     
-    @njit(fastmath=True, cache=True)
+    @njit(cache=True)
     def spearman_numba_ultra(x: np.ndarray, y: np.ndarray) -> Tuple[float32, float32]:
         """Numba Spearman计算"""
         n = len(x)
@@ -223,48 +236,52 @@ if NUMBA_AVAILABLE:
         
         return np.float32(r), np.float32(p)
     
-    @njit(fastmath=True, cache=True)
+    @njit(cache=True)
     def pearson_numba_ultra(x: np.ndarray, y: np.ndarray) -> Tuple[float32, float32]:
-        """的Numba Pearson计算 - 避免Python对象"""
+        """Numba Pearson correlation with pairwise NaN filtering."""
         n = len(x)
-        if n < 3:
+        valid_mask = ~np.isnan(x) & ~np.isnan(y)
+        n_valid = 0
+        for i in range(n):
+            if valid_mask[i]:
+                n_valid += 1
+        if n_valid < 3:
             return np.float32(np.nan), np.float32(1.0)
-        
-        # 计算均值
+
         x_sum = 0.0
         y_sum = 0.0
         for i in range(n):
-            x_sum += x[i]
-            y_sum += y[i]
-        
-        x_mean = x_sum / n
-        y_mean = y_sum / n
-        
-        # 计算协方差和方差
+            if valid_mask[i]:
+                x_sum += x[i]
+                y_sum += y[i]
+
+        x_mean = x_sum / n_valid
+        y_mean = y_sum / n_valid
+
         cov = 0.0
         var_x = 0.0
         var_y = 0.0
         for i in range(n):
-            dx = x[i] - x_mean
-            dy = y[i] - y_mean
-            cov += dx * dy
-            var_x += dx * dx
-            var_y += dy * dy
-        
-        # 防止除零
+            if valid_mask[i]:
+                dx = x[i] - x_mean
+                dy = y[i] - y_mean
+                cov += dx * dy
+                var_x += dx * dx
+                var_y += dy * dy
+
         if var_x == 0 or var_y == 0:
             return np.float32(np.nan), np.float32(1.0)
-        
-        # 计算相关系数
+
         r = cov / np.sqrt(var_x * var_y)
-        if r > 1.0: r = 1.0
-        if r < -1.0: r = -1.0
-        
-        p = _correlation_pvalue(r, n)
-        
+        if r > 1.0:
+            r = 1.0
+        if r < -1.0:
+            r = -1.0
+
+        p = _correlation_pvalue(r, n_valid)
         return np.float32(r), np.float32(p)
-    
-    @njit(fastmath=True, cache=True)
+
+    @njit(cache=True)
     def compute_correlation_numba(x: np.ndarray, y: np.ndarray, min_samples: int32, method: int) -> Tuple[float32, float32]:
         """
         Numba版本的相关性计算 - 处理NaN值
@@ -340,7 +357,7 @@ if NUMBA_AVAILABLE:
         
         return np.float32(r), np.float32(p)
     
-    @njit(fastmath=True, cache=True, parallel=True)
+    @njit(cache=True, parallel=True)
     def batch_correlations(target_data: np.ndarray, de_data_batch: np.ndarray,
                           start_idx: int, batch_size: int, method: int, min_samples: int) -> Tuple[np.ndarray, np.ndarray]:
         """批量计算相关性 - 向量化加速(修复多维索引问题)"""
@@ -416,7 +433,7 @@ class SharedMemoryManager:
         except Exception as e:
             # 回退: 使用内存映射文件
             self.logger.warning(f"共享内存失败,使用内存映射: {e}")
-            temp_file = os.path.join(CACHE_DIR, f"{self.prefix}_{name}.dat")
+            temp_file = os.path.join(_get_cache_dir(), f"{self.prefix}_{name}.dat")
             self.temp_files[name] = temp_file
             
             with open(temp_file, 'wb') as f:
@@ -487,7 +504,7 @@ class GeneCorrelationUltra:
         self.use_dtype = use_dtype
         self.sample_spots = sample_spots
         self.batch_size = batch_size
-        self.enable_numba = enable_numba and method in ['pearson', 'spearman'] and NUMBA_AVAILABLE
+        self.enable_numba = enable_numba and self.method in ['pearson', 'spearman'] and NUMBA_AVAILABLE
         self.verbose = verbose
         
         # 设置日志
@@ -621,7 +638,7 @@ class GeneCorrelationUltra:
         # 检查是否为稀疏矩阵 - 更健壮的检测方式
         try:
             sample_series = expr_df.iloc[0]
-            is_sparse = pd.api.types.is_sparse(sample_series) or hasattr(sample_series, 'sparse')
+            is_sparse = isinstance(sample_series.dtype, pd.SparseDtype) or hasattr(sample_series, 'sparse')
         except:
             is_sparse = False
         
@@ -683,8 +700,20 @@ class GeneCorrelationUltra:
         n_target = len(target_data)
         n_de = len(de_data)
         
+        # 按 max_memory_mb 限制单个批次的基因数 (每个基因一行 float32)
+        n_spots = max((len(x) for x in target_data), default=0)
+        bytes_per_row = max(1, n_spots * 4)
+        budget_bytes = max(1, int(self.max_memory_mb)) * 1024 * 1024
+        max_rows = max(1, int(budget_bytes * 0.5 // bytes_per_row))
+        effective_batch = max(1, min(self.batch_size, max_rows))
+        de_chunk_size = max(1, min(500, max_rows))
+        if effective_batch < self.batch_size:
+            self.logger.info(
+                f"[相关性计算] 内存预算 {self.max_memory_mb}MB -> 批大小调整为 {effective_batch} (原 {self.batch_size})"
+            )
+        
         self.logger.info(f"[相关性计算] 流式计算 ({n_target}×{n_de} = {n_target*n_de:,} 个基因对)")
-        self.logger.info(f"[相关性计算] 使用 {self.n_workers} 进程, 每批 {self.batch_size} 个基因对")
+        self.logger.info(f"[相关性计算] 使用 {self.n_workers} 个Numba线程, 每批 {effective_batch} 个目标基因")
         self.logger.info(f"[相关性计算] 预计内存占用: <{self.max_memory_mb}MB")
         
         # 创建共享内存存储结果
@@ -700,21 +729,20 @@ class GeneCorrelationUltra:
         pval_shm.fill(1.0)
         
         # 计算批次
-        n_batches = (n_target + self.batch_size - 1) // self.batch_size
+        n_batches = (n_target + effective_batch - 1) // effective_batch
         
         with tqdm(total=n_batches, desc="相关性计算", unit="批",
                  disable=not self.verbose or not TQDM_AVAILABLE) as pbar:
             
             for batch_idx in range(n_batches):
-                start_idx = batch_idx * self.batch_size
-                end_idx = min(start_idx + self.batch_size, n_target)
+                start_idx = batch_idx * effective_batch
+                end_idx = min(start_idx + effective_batch, n_target)
                 batch_size_actual = end_idx - start_idx
                 
                 # 准备批次数据
                 target_batch = target_data[start_idx:end_idx]
                 
-                # 分块处理差异基因(每块500个)
-                de_chunk_size = 500
+                # 分块处理差异基因 (块大小受内存预算约束)
                 n_de_chunks = (n_de + de_chunk_size - 1) // de_chunk_size
                 
                 for de_chunk_idx in range(n_de_chunks):
@@ -1141,7 +1169,7 @@ class GeneCorrelationUltra:
         st_expr_matrix: Union[pd.DataFrame, sp.spmatrix, np.ndarray, "AnnData"],
         target_genes: List[str],
         de_genes: List[str]
-    ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+    ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """计算基因相关性矩阵"""
         start_time = time.time()
         self.logger.info("="*70)
@@ -1150,32 +1178,40 @@ class GeneCorrelationUltra:
         
         try:
             # 1. 准备数据
-            self.logger.info("[步骤1/5] 数据预处理...")
+            self.logger.info("[步骤1/6] 数据预处理...")
             expr_df = self._prepare_expression_matrix(st_expr_matrix)
             
             # 2. 筛选基因
-            self.logger.info("[步骤2/5] 基因筛选...")
+            self.logger.info("[步骤2/6] 基因筛选...")
             target_genes_in = self._filter_genes(expr_df, target_genes)
             de_genes_in = self._filter_genes(expr_df, de_genes)
             
             # 3. 准备数据
-            self.logger.info("[步骤3/5] 加载数据...")
+            self.logger.info("[步骤3/6] 加载数据...")
             target_data, de_data = self._prepare_data_memory_efficient(
                 expr_df, target_genes_in, de_genes_in
             )
             
             # 4. 计算相关性(流式)
-            self.logger.info("[步骤4/5] 计算相关性(流式计算)...")
-            corr_shm, pval_shm = self._calculate_correlation_streaming(
-                target_data, de_data
-            )
+            self.logger.info("[步骤4/6] 计算相关性(流式计算)...")
+            prev_threads = None
+            if self.enable_numba and NUMBA_AVAILABLE:
+                prev_threads = get_num_threads()
+                set_num_threads(max(1, min(int(self.n_workers), prev_threads)))
+            try:
+                corr_shm, pval_shm = self._calculate_correlation_streaming(
+                    target_data, de_data
+                )
+            finally:
+                if prev_threads is not None:
+                    set_num_threads(prev_threads)
             
             # 5. P值校正
-            self.logger.info("[步骤5/5] P值校正...")
+            self.logger.info("[步骤5/6] P值校正...")
             pval_shm = self._adjust_p_values_streaming(pval_shm)
             
             # 6. 提取显著对
-            self.logger.info("[步骤6/5] 提取显著相关对...")
+            self.logger.info("[步骤6/6] 提取显著相关对...")
             sig_pairs = self._extract_significant_pairs_efficient(
                 corr_shm, pval_shm, target_genes_in, de_genes_in
             )
@@ -1196,7 +1232,8 @@ class GeneCorrelationUltra:
                 'p_adjust': self.p_adjust,
                 'threshold_p': self.threshold_p,
                 'significant_pairs_count': len(sig_pairs),
-                'max_memory_mb': self._get_memory_usage(),
+                'max_memory_mb': self.max_memory_mb,
+                'peak_memory_mb': self._get_memory_usage(),
                 'n_workers': self.n_workers,
                 'batch_size': self.batch_size
             })
@@ -1245,12 +1282,12 @@ def gene_correlation_ultra(
     matrix_format: str = "npz"
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    基因相关性分析
+    基因相关性分析（函数式入口，等价于 GeneCorrelationUltra(...).compute(...) + save_results(...)）
 
     特点:
-    - 内存占用极低 (<512MB)
-    - 计算速度极快 (多进程+Numba)
-    - 支持TB级数据 (内存映射)
+    - 流式分块计算，批大小受 max_memory_mb 约束，峰值内存可控
+    - Numba JIT 批量内核（Pearson / Spearman），线程数由 n_workers 控制
+    - 精确双侧 Student-t P 值 + 全局多重检验校正
 
     参数:
         max_memory_mb: 最大内存限制 (默认512MB)
@@ -1343,66 +1380,14 @@ def load_matrices_from_csv_gz(output_dir: str) -> Tuple[pd.DataFrame, pd.DataFra
     return corr_df, pval_df
 
 
-# ========== 快速测试 ==========
+# ========== 快速自检 ==========
 if __name__ == "__main__":
-    print("="*70)
-    print("基因相关性分析工具")
-    print("="*70)
-    print("\n核心特性:")
-    print("  ⚡ 内存占用: <512MB (限制)")
-    print("  ⚡ 计算速度: 多进程+Numba并行加速")
-    print("  ⚡ 数据规模: 支持TB级数据")
-    print("  ⚡ 共享内存: 零拷贝数据共享")
-    print("  ⚡ 智能保存: NPZ格式避免内存溢出")
-    print("\n使用示例:")
-    print("""
-    from gene_correlation_ultra import gene_correlation_ultra, load_matrices_from_npz
-    import scanpy as sc
-
-    # 加载数据
-    adata = sc.read_h5ad("your_data.h5ad")
-
-    # 定义基因
-    target_genes = ["GENE1", "GENE2", ...]
-    de_genes = ["DEG1", "DEG2", ...]
-
-    # 分析 (默认不保存完整矩阵,避免内存溢出)
-    corr_df, pval_df, sig_pairs = gene_correlation_ultra(
-        st_expr_matrix=adata,
-        target_genes=target_genes,
-        de_genes=de_genes,
-        sample_spots=50000,      # 采样加速
-        max_memory_mb=512,       # 内存限制
-        n_workers=16,            # 16进程并行
-        batch_size=500,          # 每批500个
-        output_dir="results_ultra",
-        save_full_matrices=False  # 默认只保存显著对
-    )
-
-    # 如果需要完整矩阵,使用NPZ格式
-    corr_df, pval_df, sig_pairs = gene_correlation_ultra(
-        st_expr_matrix=adata,
-        target_genes=target_genes,
-        de_genes=de_genes,
-        output_dir="results_ultra",
-        save_full_matrices=True,  # 保存完整矩阵
-        matrix_format="npz"       # 使用NPZ格式(推荐)
-    )
-
-    # 后续加载NPZ矩阵
-    corr_df, pval_df = load_matrices_from_npz("results_ultra")
-
-    # 或者使用CSV.GZ格式(压缩CSV,节省80-90%空间)
-    corr_df, pval_df, sig_pairs = gene_correlation_ultra(
-        st_expr_matrix=adata,
-        target_genes=target_genes,
-        de_genes=de_genes,
-        output_dir="results_ultra",
-        save_full_matrices=True,  # 保存完整矩阵
-        matrix_format="csv.gz"    # 使用CSV.GZ格式(压缩CSV)
-    )
-
-    # 后续加载CSV.GZ矩阵
-    from gene_correlation_ultra import load_matrices_from_csv_gz
-    corr_df, pval_df = load_matrices_from_csv_gz("results_ultra")
-    """)
+    try:
+        from . import __version__ as _version
+    except Exception:  # 以脚本方式直接运行
+        _version = "1.0.0"
+    print("=" * 70)
+    print("spatial-gene-corr / gene_correlation_ultra v%s" % _version)
+    print("=" * 70)
+    print("可运行示例: python examples/run_ultra.py")
+    print("运行测试:   pytest")

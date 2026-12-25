@@ -1,125 +1,58 @@
+"""Consistency tests: Numba Spearman kernel vs SciPy (including ties and NaN).
+
+This replaces the previous ad-hoc script that duplicated the kernel code and
+failed on NaN input.
+"""
 import numpy as np
+import pytest
 from scipy.stats import spearmanr
-import warnings
-warnings.filterwarnings("ignore")
 
-try:
-    from numba import njit
-    NUMBA_AVAILABLE = True
-except ImportError:
-    NUMBA_AVAILABLE = False
-    print("Numba 不可用，无法测试")
-    exit(1)
+from gene_correlation_ultra import GeneCorrelationUltra
 
-# Numba 秩计算 (使用 float64 提高精度)
-@njit(fastmath=True, cache=True)
-def _get_ranks(values: np.ndarray) -> np.ndarray:
-    n = len(values)
-    ranks = np.empty(n, dtype=np.float64)
-    sorted_indices = np.argsort(values)
-    
-    i = 0
-    while i < n:
-        j = i
-        while j < n and values[sorted_indices[j]] == values[sorted_indices[i]]:
-            j += 1
-        
-        avg_rank = (i + j - 1) / 2.0 + 1.0
-        for k in range(i, j):
-            ranks[sorted_indices[k]] = avg_rank
-        i = j
-    
-    return ranks
+pytest.importorskip("numba")
+from gene_correlation_ultra.gene_correlation_ultra import spearman_numba_ultra
 
-# Numba Spearman (使用 float64 中间计算)
-@njit(fastmath=True, cache=True)
-def spearman_numba(x: np.ndarray, y: np.ndarray):
-    valid_mask = ~np.isnan(x) & ~np.isnan(y)
-    n_valid = valid_mask.sum()
-    
-    if n_valid < 3:
-        return np.float32(np.nan)
-    
-    # 提取有效数据，使用 float64
-    x_valid = np.empty(n_valid, dtype=np.float64)
-    y_valid = np.empty(n_valid, dtype=np.float64)
-    idx = 0
-    for i in range(len(x)):
-        if valid_mask[i]:
-            x_valid[idx] = x[i]
-            y_valid[idx] = y[i]
-            idx += 1
-    
-    # 计算秩
-    x_ranks = _get_ranks(x_valid)
-    y_ranks = _get_ranks(y_valid)
-    
-    # 手动计算均值 (避免 .mean() 的精度问题)
-    x_sum = 0.0
-    y_sum = 0.0
-    for i in range(n_valid):
-        x_sum += x_ranks[i]
-        y_sum += y_ranks[i]
-    
-    x_mean = x_sum / n_valid
-    y_mean = y_sum / n_valid
-    
-    # 计算协方差和方差
-    cov = 0.0
-    var_x = 0.0
-    var_y = 0.0
-    for i in range(n_valid):
-        dx = x_ranks[i] - x_mean
-        dy = y_ranks[i] - y_mean
-        cov += dx * dy
-        var_x += dx * dx
-        var_y += dy * dy
-    
-    if var_x == 0 or var_y == 0:
-        return np.float32(np.nan)
-    
-    r = cov / np.sqrt(var_x * var_y)
-    return np.float32(r)
-
-print("="*70)
-print("Spearman 相关性一致性测试 (修复版)")
-print("="*70)
-
-# 测试用例
-test_cases = [
-    ("简单线性正相关", np.array([1, 2, 3, 4, 5], dtype=np.float32), np.array([2, 4, 6, 8, 10], dtype=np.float32)),
-    ("简单线性负相关", np.array([1, 2, 3, 4, 5], dtype=np.float32), np.array([10, 8, 6, 4, 2], dtype=np.float32)),
-    ("并列值", np.array([1, 2, 2, 4, 5], dtype=np.float32), np.array([1, 3, 3, 5, 7], dtype=np.float32)),
-    ("含NaN", np.array([1, 2, np.nan, 4, 5], dtype=np.float32), np.array([2, 4, 6, 8, 10], dtype=np.float32)),
-    ("随机数据", np.array([3, 1, 4, 1, 5, 9, 2, 6], dtype=np.float32), np.array([2, 7, 1, 8, 2, 8, 1, 8], dtype=np.float32)),
-    ("小样本", np.array([1.0, 2.0, 3.0], dtype=np.float32), np.array([2.0, 4.0, 6.0], dtype=np.float32)),
+CASES = [
+    ("linear_positive", np.array([1, 2, 3, 4, 5], dtype=np.float32),
+     np.array([2, 4, 6, 8, 10], dtype=np.float32)),
+    ("linear_negative", np.array([1, 2, 3, 4, 5], dtype=np.float32),
+     np.array([10, 8, 6, 4, 2], dtype=np.float32)),
+    ("ties", np.array([1, 2, 2, 4, 5], dtype=np.float32),
+     np.array([1, 3, 3, 5, 7], dtype=np.float32)),
+    ("with_nan", np.array([1, 2, np.nan, 4, 5], dtype=np.float32),
+     np.array([2, 4, 6, 8, 10], dtype=np.float32)),
+    ("random", np.array([3, 1, 4, 1, 5, 9, 2, 6], dtype=np.float32),
+     np.array([2, 7, 1, 8, 2, 8, 1, 8], dtype=np.float32)),
+    ("small_sample", np.array([1.0, 2.0, 3.0], dtype=np.float32),
+     np.array([2.0, 4.0, 6.0], dtype=np.float32)),
 ]
 
-all_match = True
-tolerance = 1e-8
 
-for name, x, y in test_cases:
-    # Numba 计算
-    r_numba = spearman_numba(x, y)
-    
-    # SciPy 计算
+@pytest.mark.parametrize("name,x,y", CASES, ids=[c[0] for c in CASES])
+def test_spearman_matches_scipy(name, x, y):
     mask = ~(np.isnan(x) | np.isnan(y))
-    r_scipy, _ = spearmanr(x[mask], y[mask])
-    
-    diff = abs(r_numba - r_scipy)
-    match = diff < tolerance
-    all_match = all_match and match
-    
-    print(f"\n{name}:")
-    print(f"  Numba:  {r_numba:.10f}")
-    print(f"  SciPy:  {r_scipy:.10f}")
-    print(f"  差异:   {diff:.2e}")
-    print(f"  状态:   {'✅ 一致' if match else '❌ 不一致'}")
+    r_ref, _ = spearmanr(x[mask], y[mask])
+    r, _ = spearman_numba_ultra(x, y)
+    assert abs(float(r) - float(r_ref)) < 1e-6
 
-print("\n" + "="*70)
-if all_match:
-    print("✅ 所有测试通过！Numba 实现与 SciPy 结果一致")
-else:
-    print("❌ 部分测试失败！需要检查实现")
-print("="*70)
 
+def test_nan_case_uses_pairwise_omission(tmp_path):
+    """The NaN case used to return 0.82078 because fastmath dropped the mask."""
+    x = np.array([1, 2, np.nan, 4, 5], dtype=np.float32)
+    y = np.array([2, 4, 6, 8, 10], dtype=np.float32)
+    r, p = spearman_numba_ultra(x, y)
+    assert abs(float(r) - 1.0) < 1e-6
+    assert float(p) == 0.0
+
+
+def test_end_to_end_consistent_with_kernel(tmp_path):
+    rng = np.random.default_rng(0)
+    mat = rng.negative_binomial(3, 0.4, size=(10, 60)).astype("float32")
+    expr = __import__("pandas").DataFrame(mat, index=[f"G{i}" for i in range(10)])
+    analyzer = GeneCorrelationUltra(
+        method="spearman", p_adjust=None, verbose=False, log_dir=str(tmp_path)
+    )
+    corr, _, _ = analyzer.compute(expr, ["G0"], ["G1", "G2"])
+    for j, d in enumerate(["G1", "G2"]):
+        r, _ = spearman_numba_ultra(mat[0], mat[int(d[1:])])
+        assert abs(float(corr.iloc[0, j]) - float(r)) < 1e-5

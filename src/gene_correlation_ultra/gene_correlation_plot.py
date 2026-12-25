@@ -291,7 +291,7 @@ def plot_correlation_heatmap(
     # 添加显著性说明
     plt.text(
         0.02, 0.02, 
-        "* P < 0.05", 
+        f"* P < {threshold_p:g}", 
         transform=plt.gca().transAxes,
         fontsize=10,
         bbox=dict(facecolor="white", alpha=0.8)
@@ -357,10 +357,15 @@ class CorrelationVisualizer:
         elif isinstance(st_expr_matrix, np.ndarray):
             self.expr_df = pd.DataFrame(st_expr_matrix)
         else:
-            self.expr_df = st_expr_matrix.copy()
+            # 与 gene_correlation_ultra 保持一致：DataFrame 的基因名大小写不敏感
+            expr_df = st_expr_matrix.copy()
+            expr_df.columns = [str(c).upper() for c in expr_df.columns]
+            expr_df.index = [str(i).upper() for i in expr_df.index]
+            self.expr_df = expr_df
     
     def _get_gene_expression(self, gene_name: str) -> np.ndarray:
-        """获取指定基因的表达值"""
+        """获取指定基因的表达值（基因名大小写不敏感）"""
+        gene_name = str(gene_name).upper()
         if gene_name in self.expr_df.columns:
             expr = self.expr_df[gene_name].values
         elif gene_name in self.expr_df.index:
@@ -428,6 +433,21 @@ class CorrelationVisualizer:
         
         return fig, ax
     
+    @staticmethod
+    def _pair_columns(sig_pairs_df: pd.DataFrame):
+        """返回显著相关对表格中基因对的列名。
+
+        兼容 ``target_gene``/``de_gene``（gene_correlation_ultra 的标准输出列）
+        以及 ``gene1``/``gene2``、``gene_x``/``gene_y`` 等旧命名。
+        """
+        for c1, c2 in (('target_gene', 'de_gene'), ('gene1', 'gene2'), ('gene_x', 'gene_y')):
+            if c1 in sig_pairs_df.columns and c2 in sig_pairs_df.columns:
+                return c1, c2
+        raise ValueError(
+            "sig_pairs_df 需要包含 target_gene/de_gene（或 gene1/gene2、gene_x/gene_y）列，"
+            "当前列: %s" % list(sig_pairs_df.columns)
+        )
+
     def plot_top_pairs_scatter_grid(
         self,
         sig_pairs_df: pd.DataFrame,
@@ -441,7 +461,7 @@ class CorrelationVisualizer:
         绘制Top基因对的散点图网格
         
         参数:
-            sig_pairs_df: 显著相关对DataFrame (需包含 gene1, gene2 列)
+            sig_pairs_df: 显著相关对DataFrame (target_gene/de_gene 列，或 gene1/gene2)
             top_n: Top N基因对
             n_cols: 每列子图数量
             method: 相关系数类型
@@ -454,6 +474,7 @@ class CorrelationVisualizer:
         self.logger.info(f"[网格图] 绘制Top {top_n}基因对")
         
         # 选择Top N
+        gene_col1, gene_col2 = self._pair_columns(sig_pairs_df)
         top_pairs = sig_pairs_df.head(top_n)
         
         # 计算行列数
@@ -467,7 +488,7 @@ class CorrelationVisualizer:
         
         # 绘制每个基因对
         for idx, (_, row) in enumerate(top_pairs.iterrows()):
-            gene1, gene2 = row['gene1'], row['gene2']
+            gene1, gene2 = row[gene_col1], row[gene_col2]
             ax = axes[idx]
             
             # 获取表达值
@@ -492,14 +513,14 @@ class CorrelationVisualizer:
             # 散点图
             ax.scatter(expr1, expr2, s=10, alpha=0.5, color='black', edgecolors='none')
             
-            # 趋势线
-            from sklearn.linear_model import LinearRegression
+            # 趋势线（np.polyfit，不依赖 scikit-learn）
             valid_idx = np.where(valid_mask)[0]
             if len(valid_idx) > 1:
-                lr = LinearRegression()
-                lr.fit(expr1[valid_idx].reshape(-1, 1), expr2[valid_idx])
-                x_line = np.linspace(expr1.min(), expr1.max(), 100)
-                y_line = lr.predict(x_line.reshape(-1, 1))
+                x_valid = expr1[valid_idx].astype(np.float64)
+                y_valid = expr2[valid_idx].astype(np.float64)
+                slope, intercept = np.polyfit(x_valid, y_valid, 1)
+                x_line = np.linspace(x_valid.min(), x_valid.max(), 100)
+                y_line = slope * x_line + intercept
                 ax.plot(x_line, y_line, color='red', linewidth=1.5)
             
             # 标注
@@ -512,7 +533,7 @@ class CorrelationVisualizer:
             ax.spines['right'].set_visible(False)
         
         # 隐藏多余子图
-        for idx in range(top_n, len(axes)):
+        for idx in range(min(top_n, len(top_pairs)), len(axes)):
             axes[idx].axis('off')
         
         plt.tight_layout()
@@ -552,10 +573,12 @@ class CorrelationVisualizer:
         
         # 获取或计算相关系数
         corrs = []
+        pair_cols = self._pair_columns(sig_pairs_df) if sig_pairs_df is not None else None
         for gene1, gene2 in gene_pairs:
             # 优先使用已有相关系数
             if sig_pairs_df is not None:
-                mask = (sig_pairs_df['gene1'] == gene1) & (sig_pairs_df['gene2'] == gene2)
+                mask = ((sig_pairs_df[pair_cols[0]] == gene1) &
+                        (sig_pairs_df[pair_cols[1]] == gene2))
                 if mask.any():
                     corr = sig_pairs_df.loc[mask, 'correlation'].values[0]
                     corrs.append(corr)

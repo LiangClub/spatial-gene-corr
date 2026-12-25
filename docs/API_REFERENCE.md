@@ -1,30 +1,38 @@
 # API 参考文档
 
-本文档提供 `gene_correlation_ultra` 包的详细 API 参考。
-
-## 核心函数
-
-### compute_correlation_numba
-
-计算基因相关性矩阵（Numba 加速）。
+本文档提供 `gene_correlation_ultra` 包（spatial-gene-corr）的 API 参考。所有公开接口均从包顶层导出：
 
 ```python
-def compute_correlation_numba(
-    st_expr_matrix: AnnData,
+from gene_correlation_ultra import (
+    gene_correlation_ultra,        # 函数式入口
+    GeneCorrelationUltra,          # 面向对象入口
+    compute_correlation_numba,     # 单对基因内核
+    load_matrices_from_npz,
+    load_matrices_from_csv_gz,
+    __version__,
+)
+```
+
+## 函数式入口：`gene_correlation_ultra`
+
+```python
+def gene_correlation_ultra(
+    st_expr_matrix: Union[pd.DataFrame, sp.spmatrix, np.ndarray, AnnData],
     target_genes: List[str],
     de_genes: List[str],
     method: str = "pearson",
+    p_adjust: str = "fdr_bh",
     threshold_p: float = 0.05,
     min_corr_threshold: float = 0.0,
-    n_workers: int = None,
-    batch_size: int = 500,
     max_memory_mb: int = 512,
-    sample_spots: int = None,
-    output_dir: str = "results",
+    n_workers: Optional[int] = None,
+    enable_numba: bool = True,
+    sample_spots: Optional[int] = None,
+    batch_size: int = 500,
+    output_dir: str = "correlation_ultra",
+    verbose: bool = True,
     save_full_matrices: bool = False,
-    matrix_format: str = "npz",
-    p_adjust: str = "fdr_bh",
-    verbose: bool = True
+    matrix_format: str = "npz"
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
 ```
 
@@ -32,268 +40,292 @@ def compute_correlation_numba(
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `st_expr_matrix` | AnnData | 必需 | 空间转录组数据对象 |
-| `target_genes` | List[str] | 必需 | 目标基因列表 |
-| `de_genes` | List[str] | 必需 | 差异表达基因列表 |
-| `method` | str | "pearson" | 相关性方法: "pearson", "spearman", "kendall" |
-| `threshold_p` | float | 0.05 | P值显著性阈值 |
-| `min_corr_threshold` | float | 0.0 | 最小相关性阈值 |
-| `n_workers` | int | None | 并行进程数，默认 min(16, CPU核心数) |
-| `batch_size` | int | 500 | 批处理大小 |
-| `max_memory_mb` | int | 512 | 最大内存限制（MB） |
-| `sample_spots` | int | None | 采样spot数量（加速用） |
-| `output_dir` | str | "results" | 输出目录 |
-| `save_full_matrices` | bool | False | 是否保存完整矩阵 |
-| `matrix_format` | str | "npz" | 矩阵格式: "npz", "csv", "csv.gz" |
-| `p_adjust` | str | "fdr_bh" | P值校正方法: "fdr_bh", "bonferroni", "holm", "none" |
-| `verbose` | bool | True | 是否显示进度信息 |
+| `st_expr_matrix` | AnnData / DataFrame / sparse / ndarray | 必需 | 表达矩阵；AnnData 为 spot × gene，DataFrame 为 gene × spot |
+| `target_genes` | List[str] | 必需 | 目标基因列表（大小写不敏感） |
+| `de_genes` | List[str] | 必需 | 差异表达基因列表（大小写不敏感） |
+| `method` | str | `"pearson"` | 相关性方法：`pearson`、`spearman`、`kendall` |
+| `p_adjust` | str | `"fdr_bh"` | 多重检验校正：`fdr_bh`、`bonferroni`、`holm`、`none` |
+| `threshold_p` | float | `0.05` | 显著性阈值（校正后 P 值） |
+| `min_corr_threshold` | float | `0.0` | 最小相关性阈值，按 `abs(r)` 判断，保留负相关 |
+| `max_memory_mb` | int | `512` | 内存预算（MB），用于自动约束每批处理的基因对数量 |
+| `n_workers` | Optional[int] | `None` | Numba 线程数；`None` 时为 `min(16, CPU 核心数)`，结束后恢复原值 |
+| `enable_numba` | bool | `True` | 是否使用 Numba 内核；`False` 时回退 SciPy |
+| `sample_spots` | Optional[int] | `None` | 随机采样 spot 数（加速用，无固定随机种子） |
+| `batch_size` | int | `500` | 每批处理的 DE 基因数（会被 `max_memory_mb` 进一步限制） |
+| `output_dir` | str | `"correlation_ultra"` | 结果输出目录 |
+| `verbose` | bool | `True` | 是否输出进度与详细信息 |
+| `save_full_matrices` | bool | `False` | 是否保存完整相关/P 值矩阵 |
+| `matrix_format` | str | `"npz"` | 矩阵格式：`npz`、`csv`、`csv.gz` |
 
 **返回值**：
 
-- `corr_df`: 相关性矩阵 DataFrame (n_target_genes × n_de_genes)
-- `pval_df`: P值矩阵 DataFrame (n_target_genes × n_de_genes)
-- `sig_pairs`: 显著相关对 DataFrame
+- `corr_df`：`pd.DataFrame`，相关性矩阵（target × DE）
+- `pval_df`：`pd.DataFrame`，P 值矩阵（target × DE；已按 `p_adjust` 校正）
+- `sig_pairs`：`pd.DataFrame`，显著相关对（按 `abs_correlation` 降序）
 
-**sig_pairs 列说明**：
+**`sig_pairs` 列说明**：
 
 | 列名 | 说明 |
 |------|------|
-| `gene_x` | X轴基因 |
-| `gene_y` | Y轴基因 |
-| `correlation` | 相关系数 |
-| `p_value` | 原始P值 |
-| `p_adjusted` | 校正后P值 |
-| `significant` | 是否显著（布尔值） |
+| `target_gene` | 目标基因 |
+| `de_gene` | 差异表达基因 |
+| `correlation` | 相关系数（带符号） |
+| `p_value` | 校正后的 P 值 |
+| `abs_correlation` | 相关系数绝对值 |
+| `correlation_strength` | `very_strong` / `strong` / `moderate` / `weak` / `very_weak` |
+| `correlation_type` | `positive` / `negative` |
+| `significance_level` | `***` / `**` / `*` / `ns` |
+| `is_significant` | 是否显著（True） |
 
-## 可视化类
+**示例**：
 
-### CorrelationVisualizer
+```python
+corr_df, pval_df, sig_pairs = gene_correlation_ultra(
+    st_expr_matrix=adata,
+    target_genes=["COL1A1", "DCN", "FAP"],
+    de_genes=["POSTN", "SPP1", "IL6"],
+    method="spearman",
+    p_adjust="fdr_bh",
+    output_dir="results",
+    save_full_matrices=True,
+)
+```
 
-相关性分析结果可视化类。
+## 面向对象入口：`GeneCorrelationUltra`
+
+```python
+class GeneCorrelationUltra:
+    def __init__(
+        self,
+        method: str = "pearson",
+        p_adjust: str = "fdr_bh",
+        threshold_p: float = 0.05,
+        min_corr_threshold: float = 0.0,
+        drop_zeros: bool = True,
+        min_valid_samples: int = 3,
+        max_memory_mb: int = 512,
+        use_dtype: str = "float32",
+        n_workers: Optional[int] = None,
+        enable_numba: bool = True,
+        sample_spots: Optional[int] = None,
+        batch_size: int = 500,
+        verbose: bool = True,
+        log_dir: str = "correlation_logs",
+    )
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `method` | `"pearson"` | 相关性方法（大小写不敏感） |
+| `p_adjust` | `"fdr_bh"` | 多重检验校正方法 |
+| `threshold_p` | `0.05` | 显著性阈值 |
+| `min_corr_threshold` | `0.0` | 最小 \|r\| 阈值 |
+| `drop_zeros` | `True` | 保留参数（兼容旧版；当前按 `min_valid_samples` 过滤） |
+| `min_valid_samples` | `3` | 每个基因对最少有效样本数，不足时返回 NaN |
+| `max_memory_mb` | `512` | 内存预算（MB） |
+| `use_dtype` | `"float32"` | 载入表达向量时使用的浮点精度 |
+| `n_workers` | `None` | Numba 线程数 |
+| `enable_numba` | `True` | 是否使用 Numba（仅 pearson/spearman 生效） |
+| `sample_spots` | `None` | 随机采样 spot 数 |
+| `batch_size` | `500` | 每批处理的 DE 基因数 |
+| `verbose` | `True` | 日志级别（DEBUG/INFO） |
+| `log_dir` | `"correlation_logs"` | 日志输出目录（`gene_correlation_ultra.log`） |
+
+### `compute`
+
+```python
+corr_df, pval_df, sig_pairs = analyzer.compute(
+    st_expr_matrix=adata,
+    target_genes=target_genes,
+    de_genes=de_genes,
+)
+```
+
+执行完整流程：数据准备 → 基因筛选 → 数据加载 → 流式相关性计算（受 `n_workers` / `max_memory_mb` 约束）→ 全局 P 值校正 → 显著对提取。
+
+### `save_results`
+
+```python
+analyzer.save_results(
+    corr_df=corr_df,
+    pval_df=pval_df,
+    sig_pairs=sig_pairs,
+    stats=analyzer.stats,
+    output_dir="results",
+    save_full_matrices=True,
+    matrix_format="npz",   # "npz" | "csv" | "csv.gz"
+)
+```
+
+### `stats`
+
+`analyzer.stats` 包含：`computation_time`、`method`、`p_adjust`、`threshold_p`、`significant_pairs_count`、`max_memory_mb`（配置上限）、`peak_memory_mb`（运行峰值）、`n_workers`、`batch_size`；当存在显著对时还包含 `positive_correlations`、`negative_correlations`、`mean_correlation`。
+
+## 矩阵加载函数
+
+```python
+corr_df, pval_df = load_matrices_from_npz("results")       # 读取 matrices.npz + matrices_meta.json
+corr_df, pval_df = load_matrices_from_csv_gz("results")    # 读取 correlation_matrix.csv.gz 等
+```
+
+## 低层内核
+
+```python
+from gene_correlation_ultra import compute_correlation_numba
+
+r, p = compute_correlation_numba(x, y, 3, 0)
+```
+
+| 参数 | 说明 |
+|------|------|
+| `x`, `y` | 一维表达向量（可含 NaN，按对剔除） |
+| `min_samples` | 最小有效样本数 |
+| `method` | `0` = Pearson，`1` = Spearman |
+
+返回 `(correlation, pvalue)`（float32）：相关系数与精确双侧 Student-t P 值（`df = n_valid - 2`）。有效样本不足时返回 `(nan, 1.0)`。
+
+## 可视化 API
+
+```python
+from gene_correlation_ultra.gene_correlation_plot import (
+    CorrelationVisualizer,
+    plot_correlation,
+    plot_correlation_heatmap,
+)
+```
+
+### `CorrelationVisualizer`
 
 ```python
 class CorrelationVisualizer:
     def __init__(
         self,
-        st_expr_matrix: AnnData,
+        st_expr_matrix: Union[pd.DataFrame, np.ndarray, AnnData],
         output_dir: str = "correlation_plots",
-        dpi: int = 300,
-        figsize: Tuple[int, int] = (8, 8)
+        logger: Optional[logging.Logger] = None,
     )
 ```
 
-**参数**：
+- `st_expr_matrix`：AnnData、DataFrame 或 ndarray（基因名统一转为大写）
+- `output_dir`：图片输出目录（自动创建）
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `st_expr_matrix` | AnnData | 必需 | 空间转录组数据对象 |
-| `output_dir` | str | "correlation_plots" | 输出目录 |
-| `dpi` | int | 300 | 图片分辨率 |
-| `figsize` | Tuple[int, int] | (8, 8) | 默认图片大小 |
-
-### plot_single_pair_scatter
-
-绘制单个基因对的散点图。
+#### `plot_single_pair_scatter`
 
 ```python
-def plot_single_pair_scatter(
-    self,
-    gene_x: str,
-    gene_y: str,
-    corr: float = None,
-    pvalue: float = None,
-    figsize: Tuple[int, int] = None,
-    fontsize: int = 12,
-    show_plot: bool = True
-) -> None
+fig, ax = visualizer.plot_single_pair_scatter(
+    gene1="COL1A1",
+    gene2="POSTN",
+    method="spearman",     # pearson | spearman | kendall
+    sample_size=None,      # 大样本时可下采样
+    show_plot=False,
+    dpi=300,
+)
 ```
 
-**参数**：
+保存为 `output_dir/scatter_{gene1}_{gene2}.png`，返回 `(fig, ax)`。
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `gene_x` | str | 必需 | X轴基因名称 |
-| `gene_y` | str | 必需 | Y轴基因名称 |
-| `corr` | float | None | 相关系数（可选） |
-| `pvalue` | float | None | P值（可选） |
-| `figsize` | Tuple[int, int] | None | 图片大小 |
-| `fontsize` | int | 12 | 字体大小 |
-| `show_plot` | bool | True | 是否显示图片 |
-
-### plot_top_pairs_scatter_grid
-
-绘制Top N基因对的网格散点图。
+#### `plot_top_pairs_scatter_grid`
 
 ```python
-def plot_top_pairs_scatter_grid(
-    self,
-    sig_pairs: pd.DataFrame,
-    top_n: int = 12,
-    n_cols: int = 4,
-    figsize: Tuple[int, int] = None,
-    fontsize: int = 10
-) -> None
+fig = visualizer.plot_top_pairs_scatter_grid(
+    sig_pairs_df=sig_pairs,   # 需含 target_gene / de_gene（或 gene1 / gene2）列
+    top_n=9,
+    n_cols=3,
+    method="spearman",
+    sample_size=None,
+    dpi=300,
+)
 ```
 
-**参数**：
+保存为 `output_dir/scatter_grid_top{top_n}.png`。
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `sig_pairs` | pd.DataFrame | 必需 | 显著相关对数据（需包含gene_x, gene_y列） |
-| `top_n` | int | 12 | 展示前N个基因对 |
-| `n_cols` | int | 4 | 每列图片数 |
-| `figsize` | Tuple[int, int] | None | 总图片大小 |
-| `fontsize` | int | 10 | 字体大小 |
-
-### plot_multiple_pairs_heatmap
-
-绘制多基因对的热图。
+#### `plot_multiple_pairs_heatmap`
 
 ```python
-def plot_multiple_pairs_heatmap(
-    self,
-    gene_pairs: List[Tuple[str, str]],
-    sig_pairs: pd.DataFrame,
-    figsize: Tuple[int, int] = (12, 10),
-    fontsize: int = 12,
-    cmap: str = "RdBu_r",
-    vmin: float = -1,
-    vmax: float = 1
-) -> None
+fig = visualizer.plot_multiple_pairs_heatmap(
+    gene_pairs=[("COL1A1", "POSTN"), ("DCN", "SPP1")],
+    sig_pairs_df=sig_pairs,    # 可选：优先从中读取相关系数
+    corr_df=corr_df,           # 可选：或从相关性矩阵读取
+    method="spearman",
+    figsize=(10, 8),
+    dpi=300,
+)
 ```
 
-**参数**：
+保存为 `output_dir/heatmap_gene_pairs.png`。
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `gene_pairs` | List[Tuple[str, str]] | 必需 | 基因对列表 |
-| `sig_pairs` | pd.DataFrame | 必需 | 显著相关对数据 |
-| `figsize` | Tuple[int, int] | (12, 10) | 图片大小 |
-| `fontsize` | int | 12 | 字体大小 |
-| `cmap` | str | "RdBu_r" | 颜色映射 |
-| `vmin` | float | -1 | 最小值 |
-| `vmax` | float | 1 | 最大值 |
-
-### plot_correlation_matrix_heatmap
-
-绘制完整相关性矩阵热图。
+#### `plot_correlation_matrix_heatmap`
 
 ```python
-def plot_correlation_matrix_heatmap(
-    self,
-    gene_list: List[str],
-    corr_df: pd.DataFrame,
-    figsize: Tuple[int, int] = (10, 8),
-    fontsize: int = 10,
-    cmap: str = "RdBu_r",
-    annot: bool = True,
-    fmt: str = ".2f",
-    linewidths: float = 0.5,
-    linecolor: str = "gray"
-) -> None
+fig = visualizer.plot_correlation_matrix_heatmap(
+    genes=["COL1A1", "DCN", "POSTN"],
+    corr_df=corr_df,           # 可选：不传则实时计算
+    method="pearson",
+    figsize=(10, 8),
+    dpi=300,
+)
 ```
 
-**参数**：
+保存为 `output_dir/heatmap_correlation_matrix.png`。
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `gene_list` | List[str] | 必需 | 基因列表 |
-| `corr_df` | pd.DataFrame | 必需 | 相关性矩阵 |
-| `figsize` | Tuple[int, int] | (10, 8) | 图片大小 |
-| `fontsize` | int | 10 | 字体大小 |
-| `cmap` | str | "RdBu_r" | 颜色映射 |
-| `annot` | bool | True | 是否显示数值 |
-| `fmt` | str | ".2f" | 数值格式 |
-| `linewidths` | float | 0.5 | 线条宽度 |
-| `linecolor` | str | "gray" | 线条颜色 |
+### 独立绘图函数
+
+```python
+fig, ax = plot_correlation(x, y, xlabel="X", ylabel="Y", method="pearson",
+                           save_path=None, dpi=300, show_trendline=True, show_ci=True)
+
+fig = plot_correlation_heatmap(corr_matrix, pval_matrix, threshold_p=0.05,
+                               figsize=(10, 8), save_path=None, dpi=300)
+```
+
+`plot_correlation` 会计算并标注相关系数与 P 值，可选回归趋势线与 95% 置信区间；`plot_correlation_heatmap` 对 `P < threshold_p` 的单元格加 `*` 标注。
 
 ## 数据格式说明
 
 ### 输入数据要求
 
-`st_expr_matrix` 应为 Scanpy AnnData 对象：
-
-- 必须包含 `.X` 属性（表达矩阵）
-- 基因名称在 `.var_names` 中
-- 空间位点在 `.obs_names` 中
+- `AnnData`：`.X` 为 spot × gene（稀疏矩阵会自动转密集），基因名在 `.var_names`
+- `DataFrame`：行为基因、列为 spot
+- 稀疏矩阵 / `ndarray`：基因 × spot
 
 ### 输出文件格式
 
-#### significant_pairs.csv
+#### `significant_pairs.csv`
 
 ```csv
-gene_x,gene_y,correlation,p_value,p_adjusted,significant
-EGFR,KRAS,0.85,0.0001,0.0005,True
-TP53,MDM2,0.72,0.0003,0.0015,True
+target_gene,de_gene,correlation,p_value,abs_correlation,correlation_strength,correlation_type,significance_level,is_significant
+COL1A1,POSTN,0.72,0.0003,0.72,strong,positive,***,True
 ```
 
-#### matrices.npz
+#### `matrices.npz`
 
-NumPy 压缩格式，包含：
-- `correlation`: 相关性矩阵
-- `pvalue`: P值矩阵
-
-加载方式：
-```python
-import numpy as np
-data = np.load("results/matrices.npz")
-corr_matrix = data["correlation"]
-pval_matrix = data["pvalue"]
-```
-
-#### correlation_matrix.csv / pvalue_matrix.csv
-
-完整的CSV格式矩阵，基因名作为行和列索引。
-
-## 性能优化建议
-
-### 大规模数据（>1000基因）
+包含 `correlation` 与 `pvalue` 两个数组；基因名与元数据保存在 `matrices_meta.json`，推荐用 `load_matrices_from_npz(output_dir)` 读取：
 
 ```python
-compute_correlation_numba(
-    ...,
-    batch_size=300,      # 降低批处理大小
-    sample_spots=20000,  # 启用采样
-    max_memory_mb=256    # 降低内存限制
-)
+from gene_correlation_ultra import load_matrices_from_npz
+
+corr_df, pval_df = load_matrices_from_npz("results")
 ```
 
-### 多核优化
+## 性能与内存建议
 
-```python
-compute_correlation_numba(
-    ...,
-    n_workers=16  # 使用更多CPU核心
-)
-```
-
-### 可视化优化
-
-```python
-visualizer = CorrelationVisualizer(
-    ...,
-    dpi=150  # 降低分辨率加速
-)
-```
+- 大规模数据（>1000 基因）：适当降低 `batch_size`（如 300）与 `max_memory_mb`（如 256），或启用 `sample_spots`
+- 多核：`n_workers` 控制 Numba 线程数（默认 `min(16, CPU 核心数)`）
+- 可视化：`dpi=150` 可降低图片体积并加快保存
 
 ## 异常处理
 
-### 常见错误
-
-1. **MemoryError**: 内存不足
-   - 解决：减小 `batch_size` 或启用 `sample_spots`
-
-2. **ValueError**: 基因不在数据中
-   - 检查基因列表是否正确
-
-3. **RuntimeError**: 共享内存失败
-   - 代码会自动回退到内存映射文件
+| 异常 | 原因 | 处理 |
+|------|------|------|
+| `ValueError` | 基因都不在矩阵中，或 `sig_pairs_df` 缺少基因列 | 检查基因名（大小写不敏感）与列名 |
+| `TypeError` | `st_expr_matrix` 类型不支持 | 使用 AnnData / DataFrame / sparse / ndarray |
+| `MemoryError` | 数据过大 | 减小 `batch_size`、`max_memory_mb` 或启用 `sample_spots` |
 
 ## 版本信息
 
 - **版本**: 1.0.0
-- **最低Python版本**: 3.8
-- **最低Numba版本**: 0.56.0
+- **最低 Python 版本**: 3.8
+- **最低 Numba 版本**: 0.56.0
 
 ## 更多信息
 

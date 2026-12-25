@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+*.h5ad binary
+*.png binary
+*.pdf binary
+*.ipynb linguist-documentation

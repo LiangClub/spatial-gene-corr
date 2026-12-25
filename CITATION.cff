@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "spatial-gene-corr: Gene Correlation Analysis for Spatial Transcriptomics"
+type: software
+authors:
+  - name: "LiangClub"
+version: 1.0.0
+date-released: "2026-12-25"
+license: MIT
+repository-code: "https://github.com/LiangClub/spatial-gene-corr"
+url: "https://langyulab.com"
+keywords:
+  - "spatial transcriptomics"
+  - "gene correlation"
+  - "Pearson"
+  - "Spearman"
+  - "Numba"
+  - "bioinformatics"

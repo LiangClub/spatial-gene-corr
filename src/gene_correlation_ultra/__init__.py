@@ -1,14 +1,25 @@
-"""Gene Correlation Ultra - 极致优化的空间转录组基因相关性分析工具
+"""spatial-gene-corr: spatial transcriptomics gene correlation analysis.
 
-这个包提供了使用 Numba 加速的基因相关性计算功能，
-包括 Pearson 和 Spearman 相关系数计算。
+The package exposes the high-level entry points (:func:`gene_correlation_ultra`
+and :class:`GeneCorrelationUltra`) plus the Numba kernel and matrix loaders.
 """
 
-from .gene_correlation_ultra import compute_correlation_numba
+from .gene_correlation_ultra import (
+    GeneCorrelationUltra,
+    compute_correlation_numba,
+    gene_correlation_ultra,
+    load_matrices_from_csv_gz,
+    load_matrices_from_npz,
+)
 
 __version__ = "1.0.0"
 __author__ = "LiangYu"
 
 __all__ = [
+    "GeneCorrelationUltra",
     "compute_correlation_numba",
+    "gene_correlation_ultra",
+    "load_matrices_from_csv_gz",
+    "load_matrices_from_npz",
+    "__version__",
 ]
