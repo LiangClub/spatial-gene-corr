@@ -264,8 +264,13 @@ def plot_correlation_heatmap(
     # 创建显著性掩码（P < threshold_p 标记为*）
     corr_values = np.asarray(corr_matrix.values, dtype=np.float64)
     sig_mask = np.asarray(pval_matrix.values) < threshold_p
-    corr_text = np.char.add(np.char.mod("%.2f", corr_values).astype(object),
-                            np.where(sig_mask, "*", ""))
+    # 逐元素格式化（避免 np.char 在 NumPy 1.x 与 object 数组上不兼容）
+    corr_text = np.array(
+        [["%.2f%s" % (corr_values[i, j], "*" if sig_mask[i, j] else "")
+          for j in range(corr_values.shape[1])]
+         for i in range(corr_values.shape[0])],
+        dtype=object,
+    )
 
     # 绘图
     plt.figure(figsize=figsize)
