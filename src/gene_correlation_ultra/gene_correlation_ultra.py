@@ -7,9 +7,10 @@
 3. ✅ Numba向量化加速 - 计算速度提升10-20x
 4. ✅ 内存映射 - 支持TB级数据
 5. ✅ float16压缩 - 内存占用减半
-6. ✅ 近似P值计算 - 避免scipy调用开销
+6. ✅ 精确Student-t双侧P值 (不完全Beta函数, Numba加速)
 """
 
+import math
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -24,12 +25,9 @@ import logging
 import json
 import tempfile
 import mmap
-import pickle
 import gzip
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import shared_memory
-from functools import partial
 
 warnings.filterwarnings("ignore")
 
@@ -42,7 +40,6 @@ except ImportError:
 
 try:
     from numba import njit, prange, float32, int32
-    from numba.typed import List as NumbaList
     NUMBA_AVAILABLE = True
 except ImportError:
     NUMBA_AVAILABLE = False
@@ -60,10 +57,92 @@ MAX_MEMORY_MB = 512  # 限制最大内存使用
 BATCH_SIZE = 500     # 每批处理500个基因对
 CACHE_DIR = tempfile.mkdtemp(prefix="correlation_cache_")
 
+# ========== 精确 Student-t 双侧 P 值 (Numba 兼容) ==========
+_BETA_EPS = 3e-14
+_BETA_FPMIN = 1e-300
+_BETA_MAXIT = 200
+
+
+@njit(cache=True)
+def _betacf(a: float, b: float, x: float) -> float:
+    """不完全 Beta 函数的连分式 (Lentz 法)"""
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < _BETA_FPMIN:
+        d = _BETA_FPMIN
+    d = 1.0 / d
+    h = d
+    for m in range(1, _BETA_MAXIT + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _BETA_FPMIN:
+            d = _BETA_FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < _BETA_FPMIN:
+            c = _BETA_FPMIN
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _BETA_FPMIN:
+            d = _BETA_FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < _BETA_FPMIN:
+            c = _BETA_FPMIN
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < _BETA_EPS:
+            break
+    return h
+
+
+@njit(cache=True)
+def _regularized_betainc(a: float, b: float, x: float) -> float:
+    """正则化不完全 Beta 函数 I_x(a, b)，精度约 1e-12"""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = np.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * np.log(x) + b * np.log1p(-x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+@njit(cache=True)
+def _t_pvalue_two_sided(t_stat: float, df: float) -> float:
+    """精确 Student-t 双侧 P 值: I_{df/(df+t^2)}(df/2, 1/2)"""
+    at = abs(t_stat)
+    if df <= 0.0 or at == 0.0:
+        return 1.0
+    if at > 1e150:
+        return 0.0
+    x = df / (df + at * at)
+    p = _regularized_betainc(0.5 * df, 0.5, x)
+    if p > 1.0:
+        p = 1.0
+    return p
+
+
+@njit(cache=True)
+def _correlation_pvalue(r: float, n_valid: int) -> float:
+    if abs(r) >= 1.0 or n_valid <= 2:
+        return 0.0
+    t_stat = r * np.sqrt((n_valid - 2) / (1.0 - r * r))
+    return _t_pvalue_two_sided(t_stat, float(n_valid - 2))
+
 
 # ========== Numba ==========
 if NUMBA_AVAILABLE:
-    @njit(fastmath=True, cache=True, parallel=True)
+    @njit(fastmath=True, cache=True)
     def _get_ranks(values: np.ndarray) -> np.ndarray:
         """Numba的秩计算 (用于Spearman)"""
         n = len(values)
@@ -88,7 +167,7 @@ if NUMBA_AVAILABLE:
         
         return ranks
     
-    @njit(fastmath=True, cache=True, parallel=True)
+    @njit(fastmath=True, cache=True)
     def spearman_numba_ultra(x: np.ndarray, y: np.ndarray) -> Tuple[float32, float32]:
         """Numba Spearman计算"""
         n = len(x)
@@ -113,7 +192,7 @@ if NUMBA_AVAILABLE:
         # 计算Pearson相关系数 (基于秩)
         x_sum = 0.0
         y_sum = 0.0
-        for i in prange(n_valid):
+        for i in range(n_valid):
             x_sum += x_ranks[i]
             y_sum += y_ranks[i]
         
@@ -124,7 +203,7 @@ if NUMBA_AVAILABLE:
         cov = 0.0
         var_x = 0.0
         var_y = 0.0
-        for i in prange(n_valid):
+        for i in range(n_valid):
             dx = x_ranks[i] - x_mean
             dy = y_ranks[i] - y_mean
             cov += dx * dy
@@ -140,25 +219,11 @@ if NUMBA_AVAILABLE:
         if r > 1.0: r = 1.0
         if r < -1.0: r = -1.0
         
-        # 快速P值计算 (使用t分布近似)
-        if abs(r) == 1.0:
-            p = 0.0
-        else:
-            t = r * np.sqrt((n_valid - 2) / (1 - r * r))
-            # 使用简化的t分布近似
-            if abs(t) < 1.0:
-                p = 1.0 - 0.35 * abs(t)
-            elif abs(t) < 2.0:
-                p = 0.65 - 0.15 * abs(t)
-            elif abs(t) < 3.0:
-                p = 0.35 - 0.08 * abs(t)
-            else:
-                p = 0.01 * np.exp(-abs(t) / 3.0)
-            p = max(0.0, min(p * 2.0, 1.0))  # 双侧检验
+        p = _correlation_pvalue(r, n_valid)
         
         return np.float32(r), np.float32(p)
     
-    @njit(fastmath=True, cache=True, parallel=True)
+    @njit(fastmath=True, cache=True)
     def pearson_numba_ultra(x: np.ndarray, y: np.ndarray) -> Tuple[float32, float32]:
         """的Numba Pearson计算 - 避免Python对象"""
         n = len(x)
@@ -168,7 +233,7 @@ if NUMBA_AVAILABLE:
         # 计算均值
         x_sum = 0.0
         y_sum = 0.0
-        for i in prange(n):
+        for i in range(n):
             x_sum += x[i]
             y_sum += y[i]
         
@@ -179,7 +244,7 @@ if NUMBA_AVAILABLE:
         cov = 0.0
         var_x = 0.0
         var_y = 0.0
-        for i in prange(n):
+        for i in range(n):
             dx = x[i] - x_mean
             dy = y[i] - y_mean
             cov += dx * dy
@@ -195,25 +260,11 @@ if NUMBA_AVAILABLE:
         if r > 1.0: r = 1.0
         if r < -1.0: r = -1.0
         
-        # 快速P值计算 (使用t分布近似)
-        if abs(r) == 1.0:
-            p = 0.0
-        else:
-            t = r * np.sqrt((n - 2) / (1 - r * r))
-            # 使用简化的t分布近似
-            if abs(t) < 1.0:
-                p = 1.0 - 0.35 * abs(t)
-            elif abs(t) < 2.0:
-                p = 0.65 - 0.15 * abs(t)
-            elif abs(t) < 3.0:
-                p = 0.35 - 0.08 * abs(t)
-            else:
-                p = 0.01 * np.exp(-abs(t) / 3.0)
-            p = max(0.0, min(p * 2.0, 1.0))  # 双侧检验
+        p = _correlation_pvalue(r, n)
         
         return np.float32(r), np.float32(p)
     
-    @njit(fastmath=True, cache=True, parallel=True)
+    @njit(fastmath=True, cache=True)
     def compute_correlation_numba(x: np.ndarray, y: np.ndarray, min_samples: int32, method: int) -> Tuple[float32, float32]:
         """
         Numba版本的相关性计算 - 处理NaN值
@@ -285,20 +336,7 @@ if NUMBA_AVAILABLE:
         if r > 1.0: r = 1.0
         if r < -1.0: r = -1.0
         
-        # 快速P值计算
-        if abs(r) == 1.0:
-            p = 0.0
-        else:
-            t = r * np.sqrt((valid_count - 2) / (1 - r * r))
-            if abs(t) < 1.0:
-                p = 1.0 - 0.35 * abs(t)
-            elif abs(t) < 2.0:
-                p = 0.65 - 0.15 * abs(t)
-            elif abs(t) < 3.0:
-                p = 0.35 - 0.08 * abs(t)
-            else:
-                p = 0.01 * np.exp(-abs(t) / 3.0)
-            p = max(0.0, min(p * 2.0, 1.0))
+        p = _correlation_pvalue(r, valid_count)
         
         return np.float32(r), np.float32(p)
     
@@ -343,7 +381,12 @@ else:
                 valid_mask = ~(np.isnan(x) | np.isnan(y))
                 if valid_mask.sum() < min_samples:
                     continue
-                corr, pval = pearsonr(x[valid_mask], y[valid_mask])
+                if method == 0:
+                    corr, pval = pearsonr(x[valid_mask], y[valid_mask])
+                elif method == 1:
+                    corr, pval = spearmanr(x[valid_mask], y[valid_mask])
+                else:
+                    corr, pval = kendalltau(x[valid_mask], y[valid_mask])
                 corr_batch[i, j] = corr
                 pval_batch[i, j] = pval
 
@@ -353,7 +396,9 @@ else:
 # ========== 共享内存管理 ==========
 class SharedMemoryManager:
     """管理共享内存"""
-    def __init__(self):
+    
+    def __init__(self, prefix: Optional[str] = None):
+        self.prefix = prefix or f"sgc_{os.getpid()}_{id(self):x}"
         self.shared_arrays = {}
         self.temp_files = {}
     
@@ -363,14 +408,15 @@ class SharedMemoryManager:
         
         try:
             # 尝试使用系统共享内存
-            shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+            shm_name = f"{self.prefix}_{name}"
+            shm = shared_memory.SharedMemory(name=shm_name, create=True, size=size)
             array = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
             self.shared_arrays[name] = (shm, array, shape, dtype)
             return array
         except Exception as e:
             # 回退: 使用内存映射文件
             self.logger.warning(f"共享内存失败,使用内存映射: {e}")
-            temp_file = os.path.join(CACHE_DIR, f"{name}.dat")
+            temp_file = os.path.join(CACHE_DIR, f"{self.prefix}_{name}.dat")
             self.temp_files[name] = temp_file
             
             with open(temp_file, 'wb') as f:
@@ -401,11 +447,6 @@ class SharedMemoryManager:
                 pass
         
         # 清理缓存目录
-        try:
-            import shutil
-            shutil.rmtree(CACHE_DIR, ignore_errors=True)
-        except:
-            pass
 
 
 # ========== 分析器 ==========
@@ -771,54 +812,46 @@ class GeneCorrelationUltra:
         return corr_chunk, pval_chunk
     
     def _adjust_p_values_streaming(self, pval_shm: np.ndarray) -> np.ndarray:
-        """流式P值校正"""
+        """在全体验证 P 值上一次性执行多重检验校正（修复分块 BH 的统计错误）"""
         if self.p_adjust is None:
-            self.logger.info("[P值校正] 跳过P值校正")
+            self.logger.info("[P值] 跳过校正")
             return pval_shm
-        
-        self.logger.info(f"[P值校正] 应用{self.p_adjust}方法校正...")
-        
-        n_target, n_de = pval_shm.shape
-        total_pvals = n_target * n_de
-        
-        # 展平P值
-        pval_flat = pval_shm.flatten()
+
+        self.logger.info(f"[P值] 应用 {self.p_adjust} 校正...")
+
+        pval_flat = pval_shm.ravel()
         valid_mask = ~np.isnan(pval_flat)
-        pval_valid = pval_flat[valid_mask]
-        
-        self.logger.info(f"[P值校正] 处理 {len(pval_valid):,} 个有效P值...")
-        
-        if len(pval_valid) > 0:
-            # 分块校正
-            chunk_size = 200000
-            pval_adj = np.empty_like(pval_valid)
-            
-            with tqdm(total=len(pval_valid)//chunk_size + 1, desc="P值校正", unit="批",
-                     disable=not self.verbose or not TQDM_AVAILABLE) as pbar:
-                for i in range(0, len(pval_valid), chunk_size):
-                    end_idx = min(i + chunk_size, len(pval_valid))
-                    batch = pval_valid[i:end_idx]
-                    
-                    if len(batch) > 0:
-                        _, batch_adj, _, _ = multipletests(
-                            batch, method=self.p_adjust, alpha=self.threshold_p
-                        )
-                        pval_adj[i:end_idx] = batch_adj
-                    
-                    pbar.update(1)
-                    
-                    # 每10批GC一次
-                    if i % (chunk_size * 10) == 0:
-                        gc.collect()
-            
-            # 写回共享内存
-            pval_flat[valid_mask] = pval_adj
-            pval_shm[:] = pval_flat.reshape(n_target, n_de)
-            
-            self.logger.info(f"[P值校正] 校正完成")
-        
+        n_valid = int(valid_mask.sum())
+        self.logger.info(f"[P值] 处理 {n_valid:,} 个有效 P 值...")
+
+        if n_valid == 0:
+            return pval_shm
+
+        valid_positions = np.flatnonzero(valid_mask)
+        pvals = pval_flat[valid_positions].astype(np.float64)
+
+        if self.p_adjust == "fdr_bh":
+            order = np.argsort(pvals, kind="mergesort")
+            ranked = pvals[order]
+            n = ranked.size
+            adjusted_sorted = np.empty(n, dtype=np.float64)
+            running_min = 1.0
+            for k in range(n - 1, -1, -1):
+                val = ranked[k] * n / (k + 1)
+                if val < running_min:
+                    running_min = val
+                adjusted_sorted[k] = running_min
+            adjusted = np.empty(n, dtype=np.float64)
+            adjusted[order] = np.minimum(adjusted_sorted, 1.0)
+        else:
+            _, adjusted, _, _ = multipletests(pvals, method=self.p_adjust, alpha=self.threshold_p)
+            adjusted = adjusted.astype(np.float64)
+
+        pval_flat[valid_positions] = adjusted.astype(np.float32)
+        pval_shm[...] = pval_flat.reshape(pval_shm.shape)
+        self.logger.info("[P值] 校正完成")
         return pval_shm
-    
+
     def _extract_significant_pairs_efficient(
         self,
         corr_shm: np.ndarray,
@@ -858,60 +891,41 @@ class GeneCorrelationUltra:
         
         # 获取索引
         target_indices, de_indices = np.where(sig_mask)
-        
-        # 批量构建DataFrame
-        records = []
-        batch_size = 10000
-        
-        with tqdm(total=n_sig, desc="整理显著对", unit="对",
-                 disable=not self.verbose or not TQDM_AVAILABLE) as pbar:
-            for batch_start in range(0, n_sig, batch_size):
-                batch_end = min(batch_start + batch_size, n_sig)
-                
-                batch_records = []
-                for idx in range(batch_start, batch_end):
-                    i = target_indices[idx]
-                    j = de_indices[idx]
-                    
-                    corr = corr_shm[i, j]
-                    pval = pval_shm[i, j]
-                    
-                    # 快速分类
-                    abs_corr = abs(corr)
-                    if abs_corr >= 0.8: strength = "very_strong"
-                    elif abs_corr >= 0.6: strength = "strong"
-                    elif abs_corr >= 0.4: strength = "moderate"
-                    elif abs_corr >= 0.2: strength = "weak"
-                    else: strength = "very_weak"
-                    
-                    if pval < 0.001: sig_level = "***"
-                    elif pval < 0.01: sig_level = "**"
-                    elif pval < 0.05: sig_level = "*"
-                    else: sig_level = "ns"
-                    
-                    batch_records.append({
-                        "target_gene": target_genes[i],
-                        "de_gene": de_genes[j],
-                        "correlation": corr,
-                        "p_value": pval,
-                        "abs_correlation": abs_corr,
-                        "correlation_strength": strength,
-                        "correlation_type": "positive" if corr > 0 else "negative",
-                        "significance_level": sig_level,
-                        "is_significant": True
-                    })
-                
-                records.extend(batch_records)
-                pbar.update(batch_end - batch_start)
-        
-        sig_pairs = pd.DataFrame(records)
-        
+        corr_vals = corr_shm[target_indices, de_indices].astype(np.float32)
+        pval_vals = pval_shm[target_indices, de_indices].astype(np.float32)
+        abs_corr = np.abs(corr_vals)
+
+        strength = np.select(
+            [abs_corr >= 0.8, abs_corr >= 0.6, abs_corr >= 0.4, abs_corr >= 0.2],
+            ["very_strong", "strong", "moderate", "weak"],
+            default="very_weak"
+        )
+        sig_level = np.select(
+            [pval_vals < 0.001, pval_vals < 0.01, pval_vals < 0.05],
+            ["***", "**", "*"],
+            default="ns"
+        )
+        corr_type = np.where(corr_vals > 0, "positive", "negative")
+
+        tgt = np.asarray(target_genes, dtype=object)[target_indices]
+        deg = np.asarray(de_genes, dtype=object)[de_indices]
+
+        sig_pairs = pd.DataFrame({
+            "target_gene": tgt,
+            "de_gene": deg,
+            "correlation": corr_vals,
+            "p_value": pval_vals,
+            "abs_correlation": abs_corr,
+            "correlation_strength": strength,
+            "correlation_type": corr_type,
+            "significance_level": sig_level,
+            "is_significant": True,
+        })
         if not sig_pairs.empty:
             sig_pairs = sig_pairs.sort_values("abs_correlation", ascending=False)
-            self.logger.info(f"[显著对提取] 整理完成")
-        
+        self.logger.info("[显著对] 整理完成")
         return sig_pairs
-    
+
     def _get_memory_usage(self) -> float:
         """获取当前内存使用(MB)"""
         try:
@@ -1080,29 +1094,22 @@ class GeneCorrelationUltra:
         # 直接写入，不使用追加模式
         # 追加模式在Jupyter中容易导致内核崩溃
         with open_func(filepath, mode, encoding='utf-8') as f:
-            # 写入表头
-            header_line = ','.join([''] + list(df.columns))
+            header_line = ','.join([''] + [str(c) for c in df.columns])
             f.write(header_line + '\n')
-
-            # 分块写入数据
+            id_index = df.index.to_numpy()
+            values = df.to_numpy(dtype=np.float64)
             for start_idx in range(0, total_rows, chunk_size):
                 end_idx = min(start_idx + chunk_size, total_rows)
-
-                # 获取当前块的数据
-                chunk = df.iloc[start_idx:end_idx]
-
-                # 转换为字符串并写入
-                for row_idx in range(len(chunk)):
-                    row_data = chunk.iloc[row_idx]
-                    row_str = ','.join([str(row_data.name)] +
-                                     [f'{v:.6g}' if pd.notna(v) else '' for v in row_data.values])
-                    f.write(row_str + '\n')
-
-                # 每写入10000行刷新一次
+                chunk_ids = id_index[start_idx:end_idx]
+                chunk_vals = values[start_idx:end_idx]
+                lines = [
+                    ','.join([str(name)] + [f'{v:.6g}' if np.isfinite(v) else '' for v in row])
+                    for name, row in zip(chunk_ids, chunk_vals)
+                ]
+                f.write('\n'.join(lines) + '\n')
                 if end_idx % 10000 == 0:
                     f.flush()
 
-        # 显示文件大小
         file_size_mb = os.path.getsize(filepath) / 1024 / 1024
         compression_info = f" (压缩后)" if compress else ""
         self.logger.info(f"[结果保存] {name} 保存完成{compression_info} ({file_size_mb:.1f}MB)")

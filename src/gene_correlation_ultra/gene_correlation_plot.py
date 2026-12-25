@@ -262,21 +262,17 @@ def plot_correlation_heatmap(
     绘制相关性矩阵热图，标注显著相关的单元格
     """
     # 创建显著性掩码（P < threshold_p 标记为*）
-    sig_mask = pval_matrix < threshold_p
-    # 构建标注文本（相关系数 + 显著性标记）
-    annot_text = np.empty_like(corr_matrix.values, dtype=object)
-    for i in range(corr_matrix.shape[0]):
-        for j in range(corr_matrix.shape[1]):
-            corr = f"{corr_matrix.iloc[i, j]:.2f}"
-            sig = "*" if sig_mask.iloc[i, j] else ""
-            annot_text[i, j] = f"{corr}{sig}"
+    corr_values = np.asarray(corr_matrix.values, dtype=np.float64)
+    sig_mask = np.asarray(pval_matrix.values) < threshold_p
+    corr_text = np.char.add(np.char.mod("%.2f", corr_values).astype(object),
+                            np.where(sig_mask, "*", ""))
 
     # 绘图
     plt.figure(figsize=figsize)
     sns.heatmap(
         corr_matrix,
-        annot=annot_text,
-        fmt="",  # 不使用自动格式化，直接显示annot_text
+        annot=corr_text,
+        fmt="",  # 直接使用矢量化的标注文本
         cmap=cmap,
         vmin=-1,
         vmax=1,

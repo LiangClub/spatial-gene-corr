@@ -10,11 +10,11 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
 authors = [
-    {name = "Your Name", email = "your.email@example.com"}
+    {name = "LiangYu", email = "liangyu@geneplus.org.cn"}
 ]
 keywords = ["bioinformatics", "spatial-transcriptomics", "correlation", "numba", "gene-analysis"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -48,10 +48,10 @@ jupyter = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/yourusername/gene-correlation-ultra"
-Documentation = "https://github.com/yourusername/gene-correlation-ultra#readme"
-Repository = "https://github.com/yourusername/gene-correlation-ultra"
-"Bug Tracker" = "https://github.com/yourusername/gene-correlation-ultra/issues"
+Homepage = "https://github.com/LiangClub/spatial-gene-corr"
+Documentation = "https://github.com/LiangClub/spatial-gene-corr#readme"
+Repository = "https://github.com/LiangClub/spatial-gene-corr"
+"Bug Tracker" = "https://github.com/LiangClub/spatial-gene-corr/issues"
 
 [tool.setuptools]
 packages = ["gene_correlation_ultra"]

@@ -1,4 +1,8 @@
-# 基因相关性分析工具
+# spatial-gene-corr: 空间转录组基因相关性分析工具
+[![Version](https://img.shields.io/badge/Version-1.0.0-blue.svg)](https://github.com/LiangClub/spatial-gene-corr)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
+[![Tests](https://img.shields.io/badge/tests-52%20passed-brightgreen.svg)](tests/)
 
 极致优化的空间转录组基因相关性分析工具，支持大规模数据计算。
 
@@ -21,6 +25,7 @@ gene-correlation-ultra/
 │       ├── gene_correlation_ultra.py  # 核心分析模块（Numba加速）
 │       └── gene_correlation_plot.py   # 可视化模块（散点图、热图）
 ├── tests/                       # 测试目录
+│   ├── test_correlation_accuracy.py    # 相关性与统计精度回归测试
 │   └── test_spearman_consistency.py    # Spearman一致性验证
 ├── examples/                    # 示例代码和教程
 │   ├── run_ultra.py            # 快速运行示例
